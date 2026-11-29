@@ -1,5 +1,5 @@
 """
-USB Drive Health Checker (Windows) - usb_drive_health.py v1.1.0
+USB Drive Health Checker (Windows) - usb_drive_health.py v1.2.0
 ==================================
 Tkinter GUI, Python standard library only (3.8+).
 
@@ -343,6 +343,10 @@ class Worker:
     def progress(self, frac, text):
         self.q.put(("progress", frac, text))
 
+    def bar(self, which, frac, detail):
+        """Per-phase bar for the surface test: which = 'write' | 'verify'."""
+        self.q.put(("bar", which, frac, detail))
+
     # ---- surface / fake capacity -------------------------------------------
     TAIL_CHUNKS = (1024 * 1024, 256 * 1024, 64 * 1024, 16 * 1024, 4096, 512)
 
@@ -389,18 +393,24 @@ class Worker:
             fidx = 0
             stop_writing = False
 
-            def ui(force=False):
+            def ui(force=False, final=False):
                 nonlocal last_ui
                 now = time.perf_counter()
                 if force or now - last_ui > 0.25:
                     last_ui = now
                     tot = max(est_total, written)
+                    frac = 1.0 if final else min(1.0, written / tot)
                     spd = written / io_time / 1e6 if io_time else 0
                     eta = (tot - written) / (spd * 1e6) if spd else 0
-                    self.progress(0.5 * min(1.0, written / tot),
+                    self.progress(0.5 * frac,
                                   f"Writing  {fmt_size(written)} / "
                                   f"{'~' if fill else ''}{fmt_size(tot)}"
                                   f"   {spd:.1f} MB/s   ETA {fmt_eta(eta)}")
+                    self.bar("write", frac,
+                             f"{frac * 100:5.1f}%   {fmt_size(written)} / "
+                             f"{'~' if fill and not final else ''}"
+                             f"{fmt_size(written if final else tot)}   {spd:.1f} MB/s"
+                             + ("" if final else f"   ETA {fmt_eta(eta)}"))
 
             while not stop_writing and not self.stop.is_set():
                 if limit is not None and written // BLOCK >= limit:
@@ -466,7 +476,8 @@ class Worker:
                         pass
                 fidx += 1
 
-            ui(force=True)
+            completed = res["disk_full"] or (limit is not None and written >= limit * BLOCK)
+            ui(force=True, final=completed and not self.stop.is_set())
             res["written"] = written
             res["write_speed"] = written / io_time / 1e6 if io_time else 0
             full_note = "  [disk full]" if res["disk_full"] else ""
@@ -517,16 +528,25 @@ class Worker:
                                 last_ui = now
                                 spd = checked / io_time / 1e6 if io_time else 0
                                 eta = (written - checked) / (spd * 1e6) if spd else 0
-                                self.progress(0.5 + 0.5 * checked / max(written, 1),
+                                vfrac = checked / max(written, 1)
+                                self.progress(0.5 + 0.5 * vfrac,
                                               f"Verifying {fmt_size(checked)} / {fmt_size(written)}"
                                               f"   {spd:.1f} MB/s   ETA {fmt_eta(eta)}"
                                               f"   bad sectors: {res['bad_sectors']}")
+                                self.bar("verify", vfrac,
+                                         f"{vfrac * 100:5.1f}%   {fmt_size(checked)} / "
+                                         f"{fmt_size(written)}   {spd:.1f} MB/s   "
+                                         f"ETA {fmt_eta(eta)}   bad: {res['bad_sectors']}")
                 except OSError as e:
                     res["read_errors"] += 1
                     self.log(f"Cannot open {path}: {e}")
             if self.stop.is_set():
                 res["aborted"] = True
             res["read_speed"] = checked / io_time / 1e6 if io_time else 0
+            vfrac = checked / max(written, 1)
+            self.bar("verify", vfrac,
+                     f"{vfrac * 100:5.1f}%   {fmt_size(checked)} / {fmt_size(written)}   "
+                     f"{res['read_speed']:.1f} MB/s   bad: {res['bad_sectors']}")
             self.log(f"Verify done: {fmt_size(checked)} read at {res['read_speed']:.1f} MB/s")
         except Exception as e:
             res["write_error"] = res["write_error"] or str(e)
@@ -734,7 +754,7 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(APP_TITLE + ("  [Administrator]" if is_admin() else ""))
-        self.geometry("920x680")
+        self.geometry("960x740")
         self.minsize(760, 520)
         self.q = queue.Queue()
         self.worker = None
@@ -800,6 +820,19 @@ class App(tk.Tk):
         self.status = ttk.Label(pf, text="Ready")
         self.status.pack(fill="x", pady=(4, 0))
 
+        # Per-phase bars for the surface test
+        ph = ttk.Frame(pf)
+        ph.pack(fill="x", pady=(6, 0))
+        self.phase_bars = {}
+        for row, (key, title) in enumerate((("write", "Write"), ("verify", "Verify"))):
+            ttk.Label(ph, text=title, width=7).grid(row=row, column=0, sticky="w")
+            b = ttk.Progressbar(ph, maximum=1.0)
+            b.grid(row=row, column=1, sticky="ew", pady=1)
+            lbl = ttk.Label(ph, text="", width=58, font=("Consolas", 9))
+            lbl.grid(row=row, column=2, sticky="w", padx=(8, 0))
+            self.phase_bars[key] = (b, lbl)
+        ph.columnconfigure(1, weight=1)
+
         self.verdict = tk.Label(self, text="", font=("Segoe UI", 11, "bold"), anchor="w",
                                 padx=10, pady=6)
         self.verdict.pack(fill="x", padx=8)
@@ -851,6 +884,7 @@ class App(tk.Tk):
         self.worker = Worker(self.q)
         self._set_running(True)
         self.pbar.config(value=0)
+        self._reset_phase_bars()
         self.verdict.config(text="", bg=self.cget("bg"))
 
         def run():
@@ -870,6 +904,10 @@ class App(tk.Tk):
                 msg = self.q.get_nowait()
                 if msg[0] == "log":
                     self.log(msg[1])
+                elif msg[0] == "bar":
+                    b, lbl = self.phase_bars[msg[1]]
+                    b.config(value=msg[2])
+                    lbl.config(text=msg[3])
                 elif msg[0] == "progress":
                     if msg[1] is not None:
                         self.pbar.config(value=msg[1])
@@ -881,6 +919,11 @@ class App(tk.Tk):
         except queue.Empty:
             pass
         self.after(100, self._poll)
+
+    def _reset_phase_bars(self):
+        for b, lbl in self.phase_bars.values():
+            b.config(value=0)
+            lbl.config(text="")
 
     def _show_verdict(self, text, level):
         colors = {"ok": "#d7f5dd", "warn": "#fff1c2", "bad": "#ffd6d6"}

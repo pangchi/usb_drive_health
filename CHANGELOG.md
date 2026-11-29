@@ -2,6 +2,14 @@
 
 All notable changes to this tool are recorded here.
 
+## [1.2.0] - 2026-11-29
+### Added
+- Separate **Write** and **Verify** progress bars for the surface test, each showing percent, bytes done / total, live MB/s and ETA. The Verify bar also shows a running bad-sector count. The overall progress bar and status line are unchanged.
+- The Write bar snaps to 100% when the drive fills up or the requested size is reached, and stays put if you press Stop.
+
+### Changed
+- Default window size increased to 960×740 to fit the extra bars.
+
 ## [1.1.0] - 2026-11-29
 ### Changed
 - **Full** surface test now writes until the disk is actually full instead of stopping 16 MB short. After the first disk-full error, it fills the remaining space with smaller sector-aligned writes (1 MB → 512 B), and that partial tail is verified too.
