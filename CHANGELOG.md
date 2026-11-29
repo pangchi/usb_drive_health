@@ -2,6 +2,16 @@
 
 All notable changes to this tool are recorded here.
 
+## [1.1.0] - 2026-11-29
+### Changed
+- **Full** surface test now writes until the disk is actually full instead of stopping 16 MB short. After the first disk-full error, it fills the remaining space with smaller sector-aligned writes (1 MB → 512 B), and that partial tail is verified too.
+- Fake-capacity verdict now reports how much data survived (verified OK out of written) instead of the first-error offset, which is often 0 on wrap-around drives.
+- The verdict notes when a test filled the drive completely.
+
+### Internal
+- `RawFile.write_at()` for writes from an offset in the aligned buffer.
+- Verify phase handles a partial last block per file.
+
 ## [1.0.1] - 2026-11-29
 ### Changed
 - Renamed `usb_health.py` to `usb_drive_health.py`.

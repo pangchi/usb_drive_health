@@ -24,10 +24,10 @@ Use the **Restart as Admin** button (or launch from an elevated prompt) for reli
 
 ### Surface test modes
 - **Quick (N MB):** speed test plus a basic integrity check of the first N MB of free space.
-- **Full:** fills all free space (minus 16 MB). This is the mode that **detects fake-capacity drives**.
+- **Full:** keeps writing until Windows reports **disk full**. When a 4 MB write no longer fits, it fills the rest with smaller writes (1 MB down to 512 bytes), so every last free sector gets tested. This is the mode that **detects fake-capacity drives**.
 
 Each 512-byte sector carries its own absolute offset and a random per-run tag. When verifying:
-- **Aliased sectors** (valid tag, wrong offset) mean the drive wraps writes around onto earlier addresses, which is a **counterfeit/fake capacity** drive. The GUI estimates the real usable size.
+- **Aliased sectors** (valid tag, wrong offset) mean the drive wraps writes around onto earlier addresses, which is a **counterfeit/fake capacity** drive. The GUI shows how much data actually survived, which approximates the real capacity.
 - **Corrupted sectors / read errors** mean failing flash or a bad controller.
 
 Test data goes in `X:\USBHEALTH_TEST\*.usbtest` (1 GiB files, safe for FAT32) and is always deleted afterwards. Existing files are never written. On a fake drive, though, filling it can still corrupt existing data, so **back up first**.

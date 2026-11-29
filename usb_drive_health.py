@@ -1,5 +1,5 @@
 """
-USB Drive Health Checker (Windows) - usb_drive_health.py v1.0.1
+USB Drive Health Checker (Windows) - usb_drive_health.py v1.1.0
 ==================================
 Tkinter GUI, Python standard library only (3.8+).
 
@@ -39,7 +39,7 @@ BLOCK = 4 * 1024 * 1024            # I/O block (multiple of any sector size)
 FILE_BLOCKS = 256                  # 256 x 4 MiB = 1 GiB per test file (FAT32 safe)
 TEST_DIR = "USBHEALTH_TEST"
 TEST_EXT = ".usbtest"
-MARGIN = 16 * 1024 * 1024          # free space left untouched in "full" mode
+MARGIN = 16 * 1024 * 1024          # free space left untouched in "quick" mode
 CREATE_NO_WINDOW = 0x08000000
 
 DRIVE_TYPES = {0: "Unknown", 1: "NoRoot", 2: "Removable", 3: "Fixed",
@@ -142,8 +142,12 @@ class RawFile:
         self.h = h
 
     def write(self, buf, n):
+        self.write_at(buf, 0, n)
+
+    def write_at(self, buf, offset, n):
+        """Write n bytes starting at buf.addr+offset (offset/n sector multiples)."""
         done = wintypes.DWORD(0)
-        if not k32.WriteFile(self.h, buf.addr, n, ctypes.byref(done), None):
+        if not k32.WriteFile(self.h, buf.addr + offset, n, ctypes.byref(done), None):
             err = ctypes.get_last_error()
             raise OSError(err, ctypes.FormatError(err))
         if done.value != n:
@@ -340,132 +344,190 @@ class Worker:
         self.q.put(("progress", frac, text))
 
     # ---- surface / fake capacity -------------------------------------------
-    def surface_test(self, letter, size_bytes):
+    TAIL_CHUNKS = (1024 * 1024, 256 * 1024, 64 * 1024, 16 * 1024, 4096, 512)
+
+    @staticmethod
+    def _is_full(e):
+        code = getattr(e, "winerror", None) or getattr(e, "errno", None)
+        return code in (ERROR_DISK_FULL, ERROR_HANDLE_DISK_FULL)
+
+    def surface_test(self, letter, size_bytes, fill=False):
+        """size_bytes: bytes to write. fill=True: keep writing until the disk is
+        actually full (size_bytes is then only the estimate used for progress/ETA)."""
         root = f"{letter}:\\"
         folder = os.path.join(root, TEST_DIR)
         res = dict(drive=letter, requested=size_bytes, written=0, verified=0,
                    bad_sectors=0, aliased=0, first_bad=None, write_error=None,
-                   read_errors=0, write_speed=0.0, read_speed=0.0, aborted=False)
+                   read_errors=0, write_speed=0.0, read_speed=0.0, aborted=False,
+                   disk_full=False)
         buf = None
-        files = []                       # (path, first_block, nblocks)
+        files = []                       # (path, first_block, nbytes)
         try:
             os.makedirs(folder, exist_ok=True)
             for f in os.listdir(folder):
                 if f.endswith(TEST_EXT):
                     os.remove(os.path.join(folder, f))
 
-            nblocks = size_bytes // BLOCK
-            if nblocks <= 0:
+            limit = None if fill else size_bytes // BLOCK      # blocks, None = until full
+            est_total = max(size_bytes, BLOCK)
+            if limit is not None and limit <= 0:
                 self.log("Not enough free space to test.")
                 return res
             pat = Pattern()
             buf = AlignedBuffer(BLOCK)
-            self.log(f"Writing {fmt_size(nblocks * BLOCK)} of test data to {folder} ...")
+            if fill:
+                self.log(f"Writing test data to {folder} until the disk is full "
+                         f"(about {fmt_size(est_total)}) ...")
+            else:
+                self.log(f"Writing {fmt_size(limit * BLOCK)} of test data to {folder} ...")
 
             # ---------------- WRITE ----------------
             io_time = 0.0
-            done = 0
+            written = 0                  # bytes
             last_ui = 0
             t_start = time.perf_counter()
             fidx = 0
-            while done < nblocks and not self.stop.is_set() and res["write_error"] is None:
-                count = min(FILE_BLOCKS, nblocks - done)
+            stop_writing = False
+
+            def ui(force=False):
+                nonlocal last_ui
+                now = time.perf_counter()
+                if force or now - last_ui > 0.25:
+                    last_ui = now
+                    tot = max(est_total, written)
+                    spd = written / io_time / 1e6 if io_time else 0
+                    eta = (tot - written) / (spd * 1e6) if spd else 0
+                    self.progress(0.5 * min(1.0, written / tot),
+                                  f"Writing  {fmt_size(written)} / "
+                                  f"{'~' if fill else ''}{fmt_size(tot)}"
+                                  f"   {spd:.1f} MB/s   ETA {fmt_eta(eta)}")
+
+            while not stop_writing and not self.stop.is_set():
+                if limit is not None and written // BLOCK >= limit:
+                    break
+                first_block = written // BLOCK
                 path = os.path.join(folder, f"{fidx:04d}{TEST_EXT}")
-                written_here = 0
+                fbytes = 0
                 try:
-                    with RawFile(path, write=True) as fh:
-                        for i in range(count):
-                            if self.stop.is_set():
-                                break
-                            buf.load(pat.block(done + i))
+                    fh = RawFile(path, write=True)
+                except OSError as e:
+                    if self._is_full(e):
+                        res["disk_full"] = True
+                    else:
+                        res["write_error"] = f"Cannot create test file: {e}"
+                        self.log(f"WRITE ERROR: {res['write_error']}")
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+                    break
+                with fh:
+                    for i in range(FILE_BLOCKS):
+                        if self.stop.is_set():
+                            break
+                        if limit is not None and first_block + i >= limit:
+                            break
+                        buf.load(pat.block(first_block + i))
+                        try:
                             t0 = time.perf_counter()
                             fh.write(buf, BLOCK)
                             io_time += time.perf_counter() - t0
-                            written_here += 1
-                            now = time.perf_counter()
-                            if now - last_ui > 0.25:
-                                last_ui = now
-                                b = (done + written_here) * BLOCK
-                                spd = b / io_time / 1e6 if io_time else 0
-                                eta = (nblocks * BLOCK - b) / (spd * 1e6) if spd else 0
-                                self.progress(0.5 * (done + written_here) / nblocks,
-                                              f"Writing  {fmt_size(b)} / {fmt_size(nblocks * BLOCK)}"
-                                              f"   {spd:.1f} MB/s   ETA {fmt_eta(eta)}")
-                except OSError as e:
-                    code = getattr(e, "errno", None) or getattr(e, "winerror", None)
-                    if code in (ERROR_DISK_FULL, ERROR_HANDLE_DISK_FULL):
-                        self.log(f"Disk full after {fmt_size((done + written_here) * BLOCK)} "
-                                 "(less space than reported).")
-                    else:
-                        res["write_error"] = f"{e} at offset {fmt_size((done + written_here) * BLOCK)}"
-                        self.log(f"WRITE ERROR: {res['write_error']}")
-                    if written_here == 0:
-                        break
-                    files.append((path, done, written_here))
-                    done += written_here
-                    break
-                files.append((path, done, written_here))
-                done += written_here
+                            fbytes += BLOCK
+                            written += BLOCK
+                            ui()
+                        except OSError as e:
+                            if not self._is_full(e):
+                                res["write_error"] = f"{e} at offset {fmt_size(written)}"
+                                self.log(f"WRITE ERROR: {res['write_error']}")
+                                stop_writing = True
+                                break
+                            # Disk full: fill the remaining space with smaller chunks
+                            res["disk_full"] = True
+                            stop_writing = True
+                            part = 0
+                            for chunk in self.TAIL_CHUNKS:
+                                while part + chunk <= BLOCK:
+                                    try:
+                                        t0 = time.perf_counter()
+                                        fh.write_at(buf, part, chunk)
+                                        io_time += time.perf_counter() - t0
+                                        part += chunk
+                                    except OSError:
+                                        break
+                            fbytes += part
+                            written += part
+                            break
+                if fbytes:
+                    files.append((path, first_block, fbytes))
+                else:
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
                 fidx += 1
 
-            res["written"] = done * BLOCK
-            res["write_speed"] = res["written"] / io_time / 1e6 if io_time else 0
-            self.log(f"Write done: {fmt_size(res['written'])} at {res['write_speed']:.1f} MB/s "
-                     f"(elapsed {fmt_eta(time.perf_counter() - t_start)})")
+            ui(force=True)
+            res["written"] = written
+            res["write_speed"] = written / io_time / 1e6 if io_time else 0
+            full_note = "  [disk full]" if res["disk_full"] else ""
+            self.log(f"Write done: {fmt_size(written)} at {res['write_speed']:.1f} MB/s "
+                     f"(elapsed {fmt_eta(time.perf_counter() - t_start)}){full_note}")
             if self.stop.is_set():
                 res["aborted"] = True
                 self.log("Stopped by user. Verifying what was written ...")
                 self.stop.clear()
 
             # ---------------- READ / VERIFY ----------------
-            total = done
             io_time = 0.0
-            checked = 0
+            checked = 0                  # bytes
             last_ui = 0
-            for path, first, count in files:
+            for path, first, nbytes in files:
                 if self.stop.is_set():
                     res["aborted"] = True
                     break
                 try:
                     with RawFile(path, write=False) as fh:
-                        for i in range(count):
-                            if self.stop.is_set():
-                                break
-                            bi = first + i
+                        pos = 0
+                        while pos < nbytes and not self.stop.is_set():
+                            bi = first + pos // BLOCK
+                            want = min(BLOCK, nbytes - pos)
                             t0 = time.perf_counter()
                             try:
-                                n = fh.read(buf, BLOCK)
+                                n = fh.read(buf, want)
                             except OSError as e:
                                 res["read_errors"] += 1
-                                res["bad_sectors"] += BLOCK // SECTOR
+                                res["bad_sectors"] += want // SECTOR
                                 if res["first_bad"] is None:
                                     res["first_bad"] = bi * BLOCK
                                 self.log(f"READ ERROR at {fmt_size(bi * BLOCK)}: {e}")
-                                checked += 1
+                                pos += want
+                                checked += want
                                 continue
                             io_time += time.perf_counter() - t0
                             got = buf.get(n)
-                            exp = pat.block(bi)
+                            exp = pat.block(bi)[:want]
                             if got != exp:
                                 self._diagnose(got, exp, bi, pat, res)
                             else:
-                                res["verified"] += BLOCK
-                            checked += 1
+                                res["verified"] += want
+                            pos += want
+                            checked += want
                             now = time.perf_counter()
                             if now - last_ui > 0.25:
                                 last_ui = now
-                                spd = checked * BLOCK / io_time / 1e6 if io_time else 0
-                                eta = (total - checked) * BLOCK / (spd * 1e6) if spd else 0
-                                bad = res["bad_sectors"]
-                                self.progress(0.5 + 0.5 * checked / max(total, 1),
-                                              f"Verifying {fmt_size(checked * BLOCK)} / "
-                                              f"{fmt_size(total * BLOCK)}   {spd:.1f} MB/s   "
-                                              f"ETA {fmt_eta(eta)}   bad sectors: {bad}")
+                                spd = checked / io_time / 1e6 if io_time else 0
+                                eta = (written - checked) / (spd * 1e6) if spd else 0
+                                self.progress(0.5 + 0.5 * checked / max(written, 1),
+                                              f"Verifying {fmt_size(checked)} / {fmt_size(written)}"
+                                              f"   {spd:.1f} MB/s   ETA {fmt_eta(eta)}"
+                                              f"   bad sectors: {res['bad_sectors']}")
                 except OSError as e:
                     res["read_errors"] += 1
                     self.log(f"Cannot open {path}: {e}")
-            res["read_speed"] = checked * BLOCK / io_time / 1e6 if io_time else 0
-            self.log(f"Verify done: {fmt_size(checked * BLOCK)} read at {res['read_speed']:.1f} MB/s")
+            if self.stop.is_set():
+                res["aborted"] = True
+            res["read_speed"] = checked / io_time / 1e6 if io_time else 0
+            self.log(f"Verify done: {fmt_size(checked)} read at {res['read_speed']:.1f} MB/s")
         except Exception as e:
             res["write_error"] = res["write_error"] or str(e)
             self.log(f"ERROR: {e}")
@@ -487,19 +549,18 @@ class Worker:
     def _diagnose(self, got, exp, bi, pat, res):
         bad = aliased = 0
         base = bi * BLOCK
-        for s in range(0, min(len(got), BLOCK), SECTOR):
+        for s in range(0, len(exp), SECTOR):
             if got[s:s + SECTOR] != exp[s:s + SECTOR]:
                 bad += 1
-                off, tag = struct.unpack_from("<QQ", got, s)
-                if tag == pat.tag and off != base + s:
-                    aliased += 1
+                if len(got) >= s + 16:
+                    off, tag = struct.unpack_from("<QQ", got, s)
+                    if tag == pat.tag and off != base + s:
+                        aliased += 1
                 if res["first_bad"] is None:
                     res["first_bad"] = base + s
-        if len(got) < BLOCK:
-            bad += (BLOCK - len(got)) // SECTOR
         res["bad_sectors"] += bad
         res["aliased"] += aliased
-        res["verified"] += BLOCK - bad * SECTOR
+        res["verified"] += len(exp) - bad * SECTOR
         if res["bad_sectors"] == bad:       # first corrupt block -> log detail
             kind = "data from another address (wrap-around)" if aliased else "corrupted data"
             self.log(f"MISMATCH at {fmt_size(base)}: {bad} bad sectors, {kind}")
@@ -727,7 +788,7 @@ class App(tk.Tk):
         ttk.Spinbox(opt, from_=64, to=1048576, increment=256, width=8,
                     textvariable=self.quick_mb).pack(side="left")
         ttk.Label(opt, text="MB  (speed + basic check)").pack(side="left", padx=(2, 12))
-        ttk.Radiobutton(opt, text="Full: all free space (detects fake capacity)",
+        ttk.Radiobutton(opt, text="Full: write until disk full (detects fake capacity)",
                         value="full", variable=self.mode).pack(side="left")
         for i in range(4):
             tests.columnconfigure(i, weight=1)
@@ -928,20 +989,25 @@ class App(tk.Tk):
             messagebox.showwarning(APP_TITLE, "Drive is write-protected.")
             return
         free = free_bytes(f"{d['letter']}:\\")
-        avail = max(0, free - MARGIN)
-        if self.mode.get() == "full":
-            size = avail
+        fill = self.mode.get() == "full"
+        if fill:
+            size = free                  # estimate only; writes continue until disk full
+            if size < SECTOR:
+                messagebox.showwarning(APP_TITLE, "The drive is already full.")
+                return
+            what = f"test data until the disk is full (about {fmt_size(size)})"
         else:
             try:
-                size = min(avail, int(self.quick_mb.get()) * 1024 * 1024)
+                size = min(max(0, free - MARGIN), int(self.quick_mb.get()) * 1024 * 1024)
             except (tk.TclError, ValueError):
                 messagebox.showwarning(APP_TITLE, "Invalid size.")
                 return
-        size -= size % BLOCK
-        if size < BLOCK:
-            messagebox.showwarning(APP_TITLE, "Not enough free space on the drive.")
-            return
-        msg = (f"Write and verify {fmt_size(size)} of test data on {d['letter']}: "
+            size -= size % BLOCK
+            if size < BLOCK:
+                messagebox.showwarning(APP_TITLE, "Not enough free space on the drive.")
+                return
+            what = f"{fmt_size(size)} of test data"
+        msg = (f"Write and verify {what} on {d['letter']}: "
                f"({d.get('label') or 'no label'}, {d.get('model') or ''})?\n\n"
                "Existing files are NOT touched; only free space is used, and the test "
                "files are deleted afterwards.\n\n"
@@ -949,9 +1015,9 @@ class App(tk.Tk):
                "is filled. Back up anything important first.")
         if not messagebox.askyesno(APP_TITLE, msg):
             return
-        self.log(f"=== Surface test {d['letter']}: {fmt_size(size)} "
-                 f"({'full' if self.mode.get() == 'full' else 'quick'}) ===")
-        self._start("surface_test", d["letter"], size, kind="surface")
+        self.log(f"=== Surface test {d['letter']}: "
+                 f"{'fill until disk full' if fill else fmt_size(size)} ===")
+        self._start("surface_test", d["letter"], size, fill, kind="surface")
 
     def do_stop(self):
         if self.worker:
@@ -991,11 +1057,13 @@ class App(tk.Tk):
                  f"bad sectors {r['bad_sectors']}, aliased {r['aliased']}, read errors "
                  f"{r['read_errors']}. {speeds}")
         if r["aliased"] > 0:
-            real = fmt_size(r["first_bad"]) if r["first_bad"] is not None else "?"
-            self._show_verdict(f"✖ FAKE CAPACITY: data wraps around. Real usable space is about "
-                               f"{real} of free space. {speeds}", "bad")
-            self.log(f">>> FAKE / COUNTERFEIT DRIVE: data written past ~{real} overwrote "
-                     "earlier data. Don't trust this drive with anything beyond that.")
+            real = fmt_size(r["verified"])
+            self._show_verdict(f"✖ FAKE CAPACITY: data wraps around. Only {real} of "
+                               f"{fmt_size(r['written'])} written survived. {speeds}", "bad")
+            self.log(f">>> FAKE / COUNTERFEIT DRIVE: {fmt_size(r['written'])} written but only "
+                     f"{real} read back correctly (first error at "
+                     f"{fmt_size(r['first_bad'])}). Real capacity is about {real} plus "
+                     "the space already in use. Don't trust it.")
         elif r["bad_sectors"] or r["read_errors"] or r["write_error"]:
             where = fmt_size(r["first_bad"]) if r["first_bad"] is not None else "n/a"
             self._show_verdict(f"✖ FAILED: {r['bad_sectors']} bad sectors, {r['read_errors']} read "
@@ -1005,7 +1073,8 @@ class App(tk.Tk):
         elif r["aborted"]:
             self._show_verdict(f"Stopped. {fmt_size(r['verified'])} verified OK so far. {speeds}", "warn")
         else:
-            self._show_verdict(f"✔ PASS: {fmt_size(r['verified'])} written and verified, "
+            full = " (filled to disk full)" if r.get("disk_full") else ""
+            self._show_verdict(f"✔ PASS: {fmt_size(r['verified'])} written and verified{full}, "
                                f"no errors. {speeds}", "ok")
         self.status.config(text="Surface test finished")
 
