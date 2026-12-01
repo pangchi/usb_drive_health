@@ -2,6 +2,34 @@
 
 All notable changes to this tool are recorded here.
 
+## [1.4.0] - 2026-12-01
+### Added
+- **Read Scan (read-only)**: unbuffered timed read of the whole physical drive (`\\.\PhysicalDriveN`, admin). Includes existing data, so slow-to-read old data shows up. Same latency analysis and re-reads, with CRC comparison to catch unstable blocks. Aborts after 32 consecutive read errors.
+- **Retention test**: "Keep data for retention test" option on the surface test, plus a **Verify Retention** button. The pattern is regenerated from a seed in `retention.json`, and the original per-block read times are stored as the baseline. Reports data age, lost or changed sectors, median read change and blocks more than 2× slower.
+- **History** per drive serial in `%LOCALAPPDATA%\usb_drive_health\history\`, with a History tab and per-test trend lines. Each run is compared with the previous run of the same test type.
+- **Health score**: GOOD / DEGRADING / WORN / BAD / FAKE with reasons (worst area, p99, trend, retention) in the banner and log.
+
+### Changed
+- The test pattern is now derived from a seed (SHAKE-256) instead of `os.urandom`, so it can be regenerated later.
+- The surface test asks before deleting existing retention data.
+- History is only saved for completed runs, not ones stopped early.
+
+## [1.3.0] - 2026-12-01
+### Added
+- **Per-block latency profiling**: every 4 MB block's write and read time is recorded.
+- **Classification** against a local baseline (segment median of neighbours, capped at 2× global): OK / Slow / Weak / Critical / Bad / Fake. Slowdowns under 5 ms are ignored.
+- **Re-read confirmation**: suspect blocks (worst 400 / 10%) are re-read 3×. Glitches are cleared, repeatable slow blocks are confirmed, and data that differs between reads is marked unstable.
+- **Pattern analysis**: write-cache (SLC) cliff detection, write-stall count and thermal-drift detection, reported as notes and not counted as wear.
+- **Weak-area clustering** (gaps of up to 2 blocks merged) with the worst areas listed.
+- **Block map** tab: live colour grid of the drive with hover details (position, latency, × median, re-read times).
+- **Speed** tab: write and read MB/s across the drive, plus the slowest block per pixel.
+- Third phase bar (**Re-read**). Phase bars are now set per test (Write/Verify/Re-read, Read/Re-read, Verify/Re-read).
+- Tabbed bottom area: Log / Block map / Speed / History.
+
+### Changed
+- `RawFile` gained `seek()` and a device mode (shared read/write) for raw drive access; flushes only writable handles.
+- The window is larger (1060×900) to fit the new views.
+
 ## [1.2.0] - 2026-11-29
 ### Added
 - Separate **Write** and **Verify** progress bars for the surface test, each showing percent, bytes done / total, live MB/s and ETA. The Verify bar also shows a running bad-sector count. The overall progress bar and status line are unchanged.

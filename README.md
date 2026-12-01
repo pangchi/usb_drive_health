@@ -1,7 +1,12 @@
 # USB Drive Health Checker (Windows)
 
-A single-file Tkinter GUI for checking USB flash drives, SD cards and USB SSDs/HDDs.
-It uses only the Python standard library, so there's nothing to `pip install`.
+A single-file Tkinter GUI (`usb_drive_health.py`) for checking USB flash drives, SD cards
+and USB SSDs/HDDs. It uses only the Python standard library, so there's nothing to
+`pip install`.
+
+Most USB flash drives don't report SMART data. This tool measures how hard the drive
+struggles to read each part of itself instead. Worn NAND needs read-retries and heavy
+error correction long before it returns bad data, and that shows up as read latency.
 
 ## Requirements
 - Windows 10 / 11
@@ -12,36 +17,79 @@ It uses only the Python standard library, so there's nothing to `pip install`.
 ```
 python usb_drive_health.py
 ```
-Use the **Restart as Admin** button (or launch from an elevated prompt) for reliability counters and CHKDSK.
+Use **Restart as Admin** (or an elevated prompt) for the read-only scan, reliability counters and CHKDSK.
 
-## Features
+## Tests
 
-| Button | What it does | Admin? |
-|---|---|---|
-| **Health Info** | Shows bus type, model, serial, Windows `HealthStatus`/`OperationalStatus`, storage reliability counters (temperature, wear, read/write errors, power-on hours), Windows `disk` events for that disk over the last 30 days (bad blocks, I/O retries, controller errors), and `smartctl` output if it's installed | Counters: yes |
-| **Surface / Fake-Capacity Test** | H2testw-style write → read-back → verify of free space, using unbuffered write-through I/O so the Windows cache can't hide errors. Also reports real sequential write/read speeds | No |
-| **CHKDSK (read-only)** | Runs `chkdsk X:` with no `/f`, so it reports file-system problems without changing anything | Yes |
+| Button | What it does | Writes? | Admin? |
+|---|---|---|---|
+| **Health Info** | Windows health status, reliability counters (temperature, wear, error counts), Windows `disk` events for the last 30 days, `smartctl` output if installed | No | Counters: yes |
+| **Surface / Fake-Capacity Test** | Write → verify → re-read of free space with per-block latency analysis. Detects fake capacity, corruption and worn areas | Free space only | No |
+| **Read Scan (read-only)** | Times reads across the **whole physical drive**, including existing data, with the same latency analysis | No | Yes |
+| **Verify Retention** | Re-checks data kept by an earlier surface test: what changed, and what got slower | No | No |
+| **CHKDSK (read-only)** | `chkdsk X:` without `/f` | No | Yes |
 
-### Surface test modes
-- **Quick (N MB):** speed test plus a basic integrity check of the first N MB of free space.
-- **Full:** keeps writing until Windows reports **disk full**. When a 4 MB write no longer fits, it fills the rest with smaller writes (1 MB down to 512 bytes), so every last free sector gets tested. This is the mode that **detects fake-capacity drives**.
+### Surface test options
+- **Quick (N MB):** tests the first N MB of free space (leaves 16 MB free).
+- **Full:** writes until Windows reports disk full, then fills the remainder with smaller writes (1 MB → 512 B). Needed for fake-capacity detection.
+- **Keep data for retention test:** leaves the test data plus `retention.json` on the drive (see below).
 
-While it runs, separate **Write** and **Verify** progress bars show percent done, bytes, live speed and ETA. The Verify bar also counts bad sectors as they're found.
+## How wear is detected
 
-Each 512-byte sector carries its own absolute offset and a random per-run tag. When verifying:
-- **Aliased sectors** (valid tag, wrong offset) mean the drive wraps writes around onto earlier addresses, which is a **counterfeit/fake capacity** drive. The GUI shows how much data actually survived, which approximates the real capacity.
-- **Corrupted sectors / read errors** mean failing flash or a bad controller.
+1. **Per-block timing.** Every 4 MB block's write and read time is recorded with unbuffered I/O, so neither the Windows cache nor queueing hides anything.
+2. **Baseline per region.** Each block is compared with a local baseline: the median of its 512 MB segment and the neighbouring segments, capped at 2× the drive's overall median. Drives range from 5 to 400 MB/s, so fixed thresholds wouldn't work.
 
-Test data goes in `X:\USBHEALTH_TEST\*.usbtest` (1 GiB files, safe for FAT32) and is always deleted afterwards. Existing files are never written. On a fake drive, though, filling it can still corrupt existing data, so **back up first**.
+   | Class | Read latency vs baseline | Meaning |
+   |---|---|---|
+   | OK | < 1.5× | normal |
+   | Slow | 1.5–3× | mild ECC effort |
+   | Weak | 3–10× | read-retry, worn cells |
+   | Critical | > 10× | close to failing |
+   | Bad | error / corrupted / unstable | failed |
+   | Fake | data from another address | counterfeit capacity |
+
+   Slowdowns of less than 5 ms are ignored (USB/OS jitter).
+3. **Re-read confirmation.** Weak and Critical blocks (worst 400, or 10% of the run, whichever is smaller) are re-read 3 times. A block that reads normally again was a glitch and is cleared. One that's slow every time is a real weak area. Different data on re-read marks it **unstable** (Bad).
+4. **Pattern analysis.** The cause is identified from the shape of the slowdown, so normal behaviour isn't counted as wear:
+   - Write speed drops after N GB and stays low → SLC cache filled up (normal, reported as a note)
+   - Isolated long writes → housekeeping stalls (normal)
+   - Read speed falls steadily over the whole run → likely thermal throttling (re-test cool)
+   - Repeatable slow reads in specific areas → **wear**
+5. **Health score**
+   - **FAKE**: wrap-around data
+   - **BAD**: any read error, corrupted or unstable block, write error, or data lost in a retention check
+   - **WORN**: confirmed Weak + Critical blocks over 1%, or 2 or more Critical blocks making up over 0.1%, or over 1% of blocks more than 2× slower after a retention period
+   - **DEGRADING**: a few isolated weak blocks, or worse than the last run of the same test (read median down >25%, weak blocks up >0.5 points, p99 doubled), or reads >25% slower after retention
+   - **GOOD**: none of the above
+
+   The banner names the worst area (e.g. "12 weak-or-worse blocks at 240 MB–288 MB").
+
+## Retention test
+Weak cells slowly leak charge, so data that verified fine today may come back slow or corrupt later.
+1. Run a surface test with **Keep data for retention test** ticked.
+2. Unplug the drive and store it for hours to days (longer and warmer shows more).
+3. Plug it in, select it, press **Verify Retention**.
+
+The data is regenerated from a seed stored in `X:\USBHEALTH_TEST\retention.json`, along with the original per-block read times. The report shows data age, lost sectors and how many blocks got more than 2× slower. Afterwards you can delete the data or keep it for another check.
+
+## Views
+- **Log**: full report, including the latency analysis and comparison with the previous run.
+- **Block map**: colour grid of the drive (worst class per cell); hover a cell for position, latency, × median and re-read times. Updates live during a test.
+- **Speed**: write / read MB/s across the drive, plus the slowest block per pixel. Re-read values are used, so cleared glitches don't show as dips.
+- **History**: every completed run for the selected drive, with a trend line per test type.
+
+History is stored per drive serial number in `%LOCALAPPDATA%\usb_drive_health\history\<serial>.json`.
+Cheap drives sometimes have a blank or shared serial. Then the model and size are used as the key.
 
 ## Safety
-- The write test refuses to run on the system drive or on write-protected drives.
-- Only USB/removable drives are listed by default. Tick *Show all drives* to see internal disks (read-only checks are fine on those).
+- Write tests refuse the system drive and write-protected drives, and only use free space.
+- A fake drive can still corrupt existing files when filled: **back up first**.
+- The read scan opens `\\.\PhysicalDriveN` read-only.
 
-## Notes / limitations
-- Most USB flash sticks and card readers **don't pass SMART or reliability counters** through. For those, the surface test is the real health check.
-- Drives without a partition table ("superfloppy") show up as Removable but without bus/model info.
-- A full test of a large, slow stick can take hours. Stop is safe: whatever was already written is still verified, then cleaned up.
+## Limitations
+- Flash drives remap data internally (wear levelling), so a position is a location in the drive's address space, not a fixed physical spot. How many weak areas there are and the trend over time matter more than where they are.
+- One cell or data point is a 4 MB block, so very small weak spots get averaged in.
+- USB card readers and cheap sticks vary a lot between runs. Compare runs of the same test, on the same port, with the drive at room temperature.
 
 ## Changelog
 See [CHANGELOG.md](CHANGELOG.md).
